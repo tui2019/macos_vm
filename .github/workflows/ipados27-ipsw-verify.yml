@@ -128,19 +128,27 @@ jobs:
           if not found:
               print("NOTE: iPadOS 27 cache uses a different stored corecrypto FIPS HMAC than iPhone12,1 24B119 (expected if different slice/cache)")
           PY
-          echo "=== Inspect SpringBoard hooks via ipsw dyld ==="
+          echo "=== Sample Wallpaper.plist in iPadOS 27 ==="
+          python3 - "$RUNNER_TEMP/ios27/rootfs/Library/Wallpaper" <<'PY'
+          import os, plistlib, sys
+          for root, dirs, files in os.walk(sys.argv[1]):
+              if 'Wallpaper.plist' in files:
+                  p = os.path.join(root, 'Wallpaper.plist')
+                  print("Sample:", os.path.relpath(p, sys.argv[1]))
+                  print("  ", plistlib.load(open(p, 'rb')))
+                  break
+          PY
+          echo "=== Inspect exact SpringBoard / SplashBoard hooks via ipsw dyld ==="
           MAIN_DSC="$RUNNER_TEMP/ios27/dyld/dyld_shared_cache_arm64e"
+          SB_IMG="/System/Library/PrivateFrameworks/SpringBoard.framework/SpringBoard"
+          XB_IMG="/System/Library/PrivateFrameworks/SplashBoard.framework/SplashBoard"
           if [ -f "$MAIN_DSC" ]; then
-            ipsw dyld info "$MAIN_DSC" 2>&1 | head -n 25 || true
-            for sym in \
-              "-[SBLockScreenManager _shouldShowLockScreenForReason:]" \
-              "-[SBActivationFailedAlertItem" \
-              "-[SBSetupManager isInSetupMode]" \
-              "-[SBIconController" \
-              "SBPoster"; do
-              echo "--- search: $sym ---"
-              ipsw dyld symaddr "$MAIN_DSC" -i SpringBoard "$sym" 2>&1 | head -n 10 || true
-            done
+            ipsw dyld symaddr "$MAIN_DSC" -i "$SB_IMG" -- "-[SBLockdownManager _setupActivationState]" 2>&1 || true
+            ipsw dyld symaddr "$MAIN_DSC" -i "$SB_IMG" -- "-[SBSetupManager _setSetupRequiredReason:]" 2>&1 || true
+            ipsw dyld symaddr "$MAIN_DSC" -i "$XB_IMG" -- "+[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:]" 2>&1 || true
+            ipsw dyld symaddr "$MAIN_DSC" -i "$SB_IMG" -- "-[SBLockHardwareButton longPress:]" 2>&1 || true
+            ipsw dyld symaddr "$MAIN_DSC" -i "$SB_IMG" -- "-[SBPolicyAggregator _allowsCapabilityPosterSwitcherWithExplanation:]" 2>&1 || true
+            ipsw dyld symaddr "$MAIN_DSC" -i "$SB_IMG" -- "-[SBAppSwitcherPageView _createOrDestroyWallpaperOverlayView]" 2>&1 || true
           fi
 
       - name: Test pacstrip cache & mkimage26.py --prune --metal (measure APFS size vs 8.28 GiB super)
@@ -149,9 +157,12 @@ jobs:
           cd "$RUNNER_TEMP/hakios-xnu-kernel"
           gcc -O2 -Wall -o arch/arm64/tools/pacstrip arch/arm64/tools/pacstrip.c -lcrypto
           echo "=== Running pacstrip cache ==="
-          mkdir -p "$RUNNER_TEMP/ios27/dyld-strip"
+          mkdir -p "$RUNNER_TEMP/ios27/dyld-strip" "$RUNNER_TEMP/ios27/obj"
           arch/arm64/tools/pacstrip cache "$RUNNER_TEMP/ios27/dyld-strip" "$RUNNER_TEMP/ios27/dyld"/dyld_shared_cache_arm64e "$RUNNER_TEMP/ios27/dyld"/dyld_shared_cache_arm64e.[0-9]*
           du -sh "$RUNNER_TEMP/ios27/dyld-strip"
+          echo "=== Creating placeholder stage0 for APFS size measurement ==="
+          python3 -c "import struct; open('$RUNNER_TEMP/ios27/obj/stage0','wb').write(struct.pack('<III',0xfeedfacf,0x0100000c,0)+bytes(64)+b'/hakios/sbin/init\x00')"
+          chmod 755 "$RUNNER_TEMP/ios27/obj/stage0"
           echo "=== Generating launchd jobs via mkjobs.py ==="
           (cd userland/userland && ALLOW="audio bluetooth locationd" python3 ./mkjobs.py --rest "$RUNNER_TEMP/ios27/rootfs" "$RUNNER_TEMP/ios27/jobs26" com.apple.notifyd)
           echo "jobs26 count: $(ls "$RUNNER_TEMP/ios27/jobs26" | wc -l)"
