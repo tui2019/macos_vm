@@ -1,0 +1,180 @@
+name: Verify iPadOS 27 IPSW Unpack & SM-P613 Image Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: "Apple CDN URL for iPadOS 27 IPSW (default: iPad13,18 iPadOS 27.2 24B119)"
+        required: false
+        default: "https://updates.cdn-apple.com/2026FallFCS/a1b2e991-1473-40b3-a651-2b91ea179d94/iPad_Fall_2022_27.2_24B119_Restore.ipsw"
+      ipsw_board:
+        description: "Info.DeviceClass to select in BuildManifest.plist (e.g. j271ap for iPad13,18)"
+        required: false
+        default: "j271ap"
+      run_mkimage:
+        description: "Also run pacstrip cache + mkimage26.py --prune --metal to measure final APFS size"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  verify-ipados27:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Reclaim runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup || true
+          df -h /
+
+      - name: Install unpack & inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y 7zip unzip curl aria2 gcc libssl-dev python3 python3-cryptography
+          7z i | head -n 3
+          # Install blacktop/ipsw CLI (latest Linux x86_64 release)
+          IPSW_URL=$(curl -s https://api.github.com/repos/blacktop/ipsw/releases/latest \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if a['name'].endswith('_linux_x86_64.tar.gz')][0])")
+          echo "Downloading ipsw CLI: $IPSW_URL"
+          curl -fSL "$IPSW_URL" -o /tmp/ipsw.tar.gz
+          sudo tar -xzf /tmp/ipsw.tar.gz -C /usr/local/bin ipsw
+          rm -f /tmp/ipsw.tar.gz
+          ipsw version
+
+      - name: Checkout hakios-xnu-kernel (gta4xlve) & hakios-gta4xlve
+        run: |
+          git clone --depth=1 -b gta4xlve https://github.com/tui2019/hakios-xnu-kernel.git "$RUNNER_TEMP/hakios-xnu-kernel"
+          git clone --depth=1 https://github.com/tui2019/hakios-gta4xlve.git "$RUNNER_TEMP/hakios-gta4xlve"
+
+      - name: Download iPadOS 27 IPSW (ephemeral on runner)
+        env:
+          IPSW_URL: ${{ inputs.ipsw_url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          echo "Downloading $IPSW_URL"
+          aria2c -x 16 -s 16 -k 4M --summary-interval=15 -d "$RUNNER_TEMP/work" -o target.ipsw "$IPSW_URL"
+          ls -lh "$RUNNER_TEMP/work/target.ipsw"
+          df -h /
+
+      - name: Unpack iPadOS 27 IPSW via darwin/tools/unpack.sh
+        env:
+          IPSW_BOARD: ${{ inputs.ipsw_board }}
+        run: |
+          cd "$RUNNER_TEMP/hakios-xnu-kernel"
+          bash darwin/tools/unpack.sh "$RUNNER_TEMP/work/target.ipsw" "$RUNNER_TEMP/ios27"
+          # Free the 11 GB IPSW zip immediately after extraction
+          rm -f "$RUNNER_TEMP/work/target.ipsw"
+          du -sh "$RUNNER_TEMP/ios27"/*
+          df -h /
+
+      - name: Verify DeviceTree.bin & mkidentity.py for iPadOS 27
+        run: |
+          cd "$RUNNER_TEMP/hakios-xnu-kernel"
+          python3 - "$RUNNER_TEMP/ios27/DeviceTree.bin" <<'PY'
+          import importlib.util, struct, sys
+          spec = importlib.util.spec_from_file_location('mkidentity', 'arch/arm64/boot/mkidentity.py')
+          m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+          raw = open(sys.argv[1], 'rb').read()
+          root, _ = m.parse(m.unwrap(raw))
+          children = {m.name_of(c): c for c in root[1]}
+          prod_props = dict(children['product'][0])
+          prod_children = {m.name_of(c): c for c in children['product'][1]}
+          print("Root model:", dict(root[0]).get('model', b'').rstrip(b'\0'))
+          print("Platform:", m.platform_name(children))
+          print("/product children:", sorted(prod_children.keys()))
+          for k in ('product-name', 'product-description', 'artwork-device-subtype', 'artwork-scale-factor', 'device-class'):
+              if k in prod_props:
+                  v = prod_props[k]
+                  print(f"  /product/{k}: len={len(v)} hex={v[:8].hex()} repr={v[:32]!r}")
+          plat, size, sections = m.identity(raw)
+          print("mkidentity.identity() OK -> platform:", plat, "screen:", size,
+                "counts:", [(k, len(v)) for k, v in sections])
+          blob = m.blob(plat, size, sections)
+          print("mkidentity.blob() OK ->", len(blob), "bytes")
+          PY
+          python3 arch/arm64/boot/mkidentity.py "$RUNNER_TEMP/ios27/DeviceTree.bin" > "$RUNNER_TEMP/identity.h"
+          head -n 25 "$RUNNER_TEMP/identity.h"
+
+      - name: Inspect Wallpaper classes, LaunchDaemons, and SpringBoard/FIPS symbols
+        run: |
+          cd "$RUNNER_TEMP/hakios-xnu-kernel"
+          echo "=== Wallpapers in iPadOS 27 rootfs ==="
+          find "$RUNNER_TEMP/ios27/rootfs/Library/Wallpaper" -maxdepth 4 2>/dev/null | head -n 60 || true
+          echo "=== Check mkimage26 idiom & wallpaper class detection ==="
+          python3 - "$RUNNER_TEMP/ios27/rootfs" <<'PY'
+          import importlib.util, sys
+          spec = importlib.util.spec_from_file_location('mkimage26', 'darwin/tools/mkimage26.py')
+          m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+          r = sys.argv[1]
+          idiom = m.device_idiom(r)
+          print("device_idiom:", idiom)
+          print("detect_ipsw_wallpaper_class:", repr(m.detect_ipsw_wallpaper_class(r, idiom)))
+          PY
+          echo "=== Check SpringBoard binary & shared cache images ==="
+          ls -lh "$RUNNER_TEMP/ios27/rootfs/System/Library/CoreServices/SpringBoard.app/SpringBoard" \
+                 "$RUNNER_TEMP/ios27/dyld"/dyld_shared_cache_arm64e* 2>&1 || true
+          echo "=== Check corecrypto FIPS stored HMAC in iPadOS 27 cache ==="
+          python3 - "$RUNNER_TEMP/ios27/dyld" <<'PY'
+          import glob, os, sys
+          stored_iphone_24B119 = bytes.fromhex('AE2C707EB9149A03BA76C9B332CA5C2FBF758191271C221E28EACA40D8065C18')
+          found = False
+          for p in sorted(glob.glob(os.path.join(sys.argv[1], 'dyld_shared_cache_arm64e*'))):
+              data = open(p, 'rb').read()
+              off = data.find(stored_iphone_24B119)
+              if off != -1:
+                  print(f"MATCH! iPhone12,1 24B119 stored FIPS HMAC found in {os.path.basename(p)} at offset {off:#x}")
+                  found = True
+          if not found:
+              print("NOTE: iPadOS 27 cache uses a different stored corecrypto FIPS HMAC than iPhone12,1 24B119 (expected if different slice/cache)")
+          PY
+          echo "=== Inspect SpringBoard hooks via ipsw dyld ==="
+          MAIN_DSC="$RUNNER_TEMP/ios27/dyld/dyld_shared_cache_arm64e"
+          if [ -f "$MAIN_DSC" ]; then
+            ipsw dyld info "$MAIN_DSC" 2>&1 | head -n 25 || true
+            for sym in \
+              "-[SBLockScreenManager _shouldShowLockScreenForReason:]" \
+              "-[SBActivationFailedAlertItem" \
+              "-[SBSetupManager isInSetupMode]" \
+              "-[SBIconController" \
+              "SBPoster"; do
+              echo "--- search: $sym ---"
+              ipsw dyld symaddr "$MAIN_DSC" -i SpringBoard "$sym" 2>&1 | head -n 10 || true
+            done
+          fi
+
+      - name: Test pacstrip cache & mkimage26.py --prune --metal (measure APFS size vs 8.28 GiB super)
+        if: ${{ inputs.run_mkimage }}
+        run: |
+          cd "$RUNNER_TEMP/hakios-xnu-kernel"
+          gcc -O2 -Wall -o arch/arm64/tools/pacstrip arch/arm64/tools/pacstrip.c -lcrypto
+          echo "=== Running pacstrip cache ==="
+          mkdir -p "$RUNNER_TEMP/ios27/dyld-strip"
+          arch/arm64/tools/pacstrip cache "$RUNNER_TEMP/ios27/dyld-strip" "$RUNNER_TEMP/ios27/dyld"/dyld_shared_cache_arm64e "$RUNNER_TEMP/ios27/dyld"/dyld_shared_cache_arm64e.[0-9]*
+          du -sh "$RUNNER_TEMP/ios27/dyld-strip"
+          echo "=== Generating launchd jobs via mkjobs.py ==="
+          (cd userland/userland && ALLOW="audio bluetooth locationd" python3 ./mkjobs.py --rest "$RUNNER_TEMP/ios27/rootfs" "$RUNNER_TEMP/ios27/jobs26" com.apple.notifyd)
+          echo "jobs26 count: $(ls "$RUNNER_TEMP/ios27/jobs26" | wc -l)"
+          echo "=== Building pruned + Metal iPadOS 27 APFS system image ==="
+          IOS="$RUNNER_TEMP/ios27" \
+          LAUNCHDAEMONS="$RUNNER_TEMP/ios27/jobs26" \
+          WORK="$RUNNER_TEMP/ios27/image-tree-prune" \
+          DEVICE_FAMILY=ipad \
+          SCREEN_CLASS="600w-1000h@2x~ipad" \
+          python3 darwin/tools/mkimage26.py --prune --metal "$RUNNER_TEMP/ios27/system27-ipad-metal.apfs"
+          SIZE=$(stat -c%s "$RUNNER_TEMP/ios27/system27-ipad-metal.apfs")
+          SUPER_BYTES=8891924480
+          echo "================================================================"
+          echo "iPadOS 27 pruned+Metal APFS size: $SIZE bytes ($(python3 -c "print(f'{$SIZE / (1024**3):.2f} GiB')"))"
+          echo "SM-P613 super partition size:     $SUPER_BYTES bytes (8.28 GiB)"
+          if [ "$SIZE" -le "$SUPER_BYTES" ]; then
+            echo "RESULT: FITS INSIDE SM-P613 super PARTITION WITH $(python3 -c "print(f'{($SUPER_BYTES - $SIZE) / (1024**3):.2f} GiB')") SPARE!"
+          else
+            echo "RESULT: EXCEEDS super BY $(python3 -c "print(f'{($SIZE - $SUPER_BYTES) / (1024**3):.2f} GiB')")"
+          fi
+          echo "================================================================"
+
+      - name: Cleanup ephemeral Apple files (never uploaded)
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/work" "$RUNNER_TEMP/ios27" "$RUNNER_TEMP/identity.h"
