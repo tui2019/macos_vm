@@ -33,9 +33,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y 7zip unzip curl aria2 gcc libssl-dev python3 python3-cryptography
           7z i | head -n 3
-          # Install blacktop/ipsw CLI (latest Linux x86_64 release)
+          # Install blacktop/ipsw CLI (latest Linux x86_64 release; exclude ipswd)
           IPSW_URL=$(curl -s https://api.github.com/repos/blacktop/ipsw/releases/latest \
-            | python3 -c "import json,sys; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if a['name'].endswith('_linux_x86_64.tar.gz')][0])")
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d['assets'] if a['name'].startswith('ipsw_') and a['name'].endswith('_linux_x86_64.tar.gz')][0])")
           echo "Downloading ipsw CLI: $IPSW_URL"
           curl -fSL "$IPSW_URL" -o /tmp/ipsw.tar.gz
           sudo tar -xzf /tmp/ipsw.tar.gz -C /usr/local/bin ipsw
