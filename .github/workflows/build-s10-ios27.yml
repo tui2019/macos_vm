@@ -202,8 +202,20 @@ jobs:
         working-directory: ios27-repo
         run: |
           python3 tools/srctree.py boot/firmware/mu assemble
+          # srctree.py only takes w[0] from SUBMODULES=, missing the rest of the submodules
+          git -C out/mu submodule update --init --depth 1 -- \
+            Binaries Common/Mu Common/Mu_OEM_Sample Silicium-ACPI \
+            Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
           rmdir out/mu/Mu_Basecore 2>/dev/null || true
           python3 tools/srctree.py boot/firmware/mu-basecore assemble
+          git -C out/mu/Mu_Basecore submodule update --init --depth 1 -- \
+            BaseTools/Source/C/BrotliCompress/brotli \
+            MdeModulePkg/Library/BrotliCustomDecompressLib/brotli \
+            MdeModulePkg/Universal/RegularExpressionDxe/oniguruma \
+            MdePkg/Library/BaseFdtLib/libfdt \
+            MdePkg/Library/MipiSysTLib/mipisyst \
+            SecurityPkg/DeviceSecurity/SpdmLib/libspdm \
+            UnitTestFrameworkPkg/Library/CmockaLib/cmocka
           make -C out/mu/Mu_Basecore/BaseTools -j"$(nproc)"
 
       - name: Build loader.efi & SILICIUM_UEFI.fd for beyond1lte
