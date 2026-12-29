@@ -13,6 +13,16 @@ on:
           - kernel-and-userland
           - mu-uefi
           - mali-metal
+      hakios_repo:
+        description: "GitHub owner/repo for hakios-s10 branch"
+        required: false
+        default: "tui2019/ios-b1lte"
+        type: string
+      hakios_ref:
+        description: "Branch/commit for hakios-s10"
+        required: false
+        default: "fix/s10-camera-ssp"
+        type: string
 
 permissions:
   contents: read
@@ -24,11 +34,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
-      - name: Checkout malthiscode/ios-b1lte (hakios-s10)
+      - name: Checkout hakios-s10 repo
         uses: actions/checkout@v4
         with:
-          repository: malthiscode/ios-b1lte
-          ref: hakios-s10
+          repository: ${{ inputs.hakios_repo || 'tui2019/ios-b1lte' }}
+          ref: ${{ inputs.hakios_ref || 'fix/s10-camera-ssp' }}
           path: hakios
 
       - name: Install build dependencies & Clang 20
@@ -168,6 +178,9 @@ jobs:
             $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
             pac_strip "$OBJ/oslog"
             "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+
+            $DYN -framework CoreFoundation -framework CoreMotion -framework CoreLocation -lMobileGestalt -o "$OBJ/sensors_probe" "$US/src/sensors_probe.m"
+            pac_strip "$OBJ/sensors_probe"
           '
 
           # Clean temporary build artifacts from dist/obj
