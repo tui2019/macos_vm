@@ -2,12 +2,24 @@ name: Build S10 (beyond1lte) iOS 27.2 Open-Source Binaries
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Which job(s) to run (all, kernel-and-userland, mu-uefi, mali-metal)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - kernel-and-userland
+          - mu-uefi
+          - mali-metal
 
 permissions:
   contents: read
 
 jobs:
   kernel-and-userland:
+    if: ${{ (inputs.target || 'all') == 'all' || inputs.target == 'kernel-and-userland' }}
     name: Build XNU 12377.121.6 kernel, loader.efi, and iOS 27.2 userland (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -170,6 +182,7 @@ jobs:
           retention-days: 7
 
   mu-uefi:
+    if: ${{ (inputs.target || 'all') == 'all' || inputs.target == 'mu-uefi' }}
     name: Build Mu-Silicium UEFI Firmware (SILICIUM_UEFI.fd + shim.bin)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -189,6 +202,7 @@ jobs:
         working-directory: ios27-repo
         run: |
           python3 tools/srctree.py boot/firmware/mu assemble
+          rmdir out/mu/Mu_Basecore 2>/dev/null || true
           python3 tools/srctree.py boot/firmware/mu-basecore assemble
           make -C out/mu/Mu_Basecore/BaseTools -j"$(nproc)"
 
@@ -265,6 +279,7 @@ jobs:
           retention-days: 7
 
   mali-metal:
+    if: ${{ (inputs.target || 'all') == 'all' || inputs.target == 'mali-metal' }}
     name: Build Mali-G76 Metal Driver Bundle (StarbiteMetal.bundle + libmali_metal.dylib + PanVK)
     runs-on: macos-15
     timeout-minutes: 60
