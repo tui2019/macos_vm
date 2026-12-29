@@ -248,6 +248,10 @@ jobs:
           export PYTHON_COMMAND=python3
           export CLANG_BIN="$(dirname "$(command -v clang)")/"
           export PATH="$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_BIN:$CLANG_BIN:$PATH"
+          mkdir -p "$MU/Conf"
+          cp "$EDK_TOOLS_PATH/Conf/build_rule.template" "$MU/Conf/build_rule.txt"
+          cp "$EDK_TOOLS_PATH/Conf/tools_def.template" "$MU/Conf/tools_def.txt"
+          cp "$EDK_TOOLS_PATH/Conf/target.template" "$MU/Conf/target.txt"
           PACKAGES_PATH="$MU/Mu_Basecore:$MU/Platforms/Samsung:$MU/Common/Mu:$MU/Common/Mu_OEM_Sample:$MU/Silicon/Samsung:$MU/Silicon/Silicium"
           for d in Silicium-ACPI Silicium-ACPI/Platforms/Samsung Silicium-ACPI/SoCs/Samsung; do
             [ ! -d "$MU/$d" ] || PACKAGES_PATH="$PACKAGES_PATH:$MU/$d"
