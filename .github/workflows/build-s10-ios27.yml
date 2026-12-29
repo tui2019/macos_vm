@@ -1,0 +1,382 @@
+name: Build S10 (beyond1lte) iOS 27.2 Open-Source Binaries
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel-and-userland:
+    name: Build XNU 12377.121.6 kernel, loader.efi, and iOS 27.2 userland (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Checkout malthiscode/ios-b1lte (hakios-s10)
+        uses: actions/checkout@v4
+        with:
+          repository: malthiscode/ios-b1lte
+          ref: hakios-s10
+          path: hakios
+
+      - name: Install build dependencies & Clang 20
+        run: |
+          for attempt in 1 2 3; do
+            if sudo timeout 240 apt-get update -q &&
+               sudo timeout 240 apt-get install -y -q \
+                 build-essential git curl clang lld llvm python3 perl xz-utils \
+                 flex bison m4 autoconf automake gawk \
+                 zlib1g-dev libssl-dev uuid-dev device-tree-compiler; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $((attempt * 20))
+          done
+          if sudo apt-get install -y -q clang-20 lld-20 llvm-20; then
+            echo "XNU_CLANG_DIR=/usr/lib/llvm-20/bin" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y -q clang-19 lld-19 llvm-19
+            echo "XNU_CLANG_DIR=/usr/lib/llvm-19/bin" >> "$GITHUB_ENV"
+          fi
+          echo "THEOS=$GITHUB_WORKSPACE/theos" >> "$GITHUB_ENV"
+
+      - name: Cache Theos Linux cctools toolchain + iPhoneOS16.5.sdk
+        id: theos-cache
+        uses: actions/cache@v4
+        with:
+          path: theos
+          key: theos-cctools-ios16.5-v1
+
+      - name: Fetch Theos Linux cctools (ld64 + ldid) and iPhoneOS16.5.sdk
+        if: steps.theos-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$THEOS/toolchain/linux" "$THEOS/sdks"
+          curl -fSL --retry 3 \
+            https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz \
+            -o "$GITHUB_WORKSPACE/iOSToolchain-x86_64.tar.xz"
+          tar -xJf "$GITHUB_WORKSPACE/iOSToolchain-x86_64.tar.xz" -C "$THEOS/toolchain/linux"
+          rm -f "$GITHUB_WORKSPACE/iOSToolchain-x86_64.tar.xz"
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/ld" ] && [ -x "$THEOS/toolchain/linux/linux/iphone/bin/ld" ]; then
+            mv "$THEOS/toolchain/linux/linux/iphone" "$THEOS/toolchain/linux/iphone"
+          fi
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks "$GITHUB_WORKSPACE/theos-sdks"
+          git -C "$GITHUB_WORKSPACE/theos-sdks" sparse-checkout set iPhoneOS16.5.sdk
+          mv "$GITHUB_WORKSPACE/theos-sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/iPhoneOS16.5.sdk"
+          rm -rf "$GITHUB_WORKSPACE/theos-sdks"
+
+      - name: Build XNU 12377.121.6 kernel (mach.development.bcm2837)
+        working-directory: hakios
+        env:
+          TOOLCHAIN: cctools
+        run: |
+          if ! kernel/build.sh; then
+            echo "=== exporthdrs.log (last 80 lines) ==="
+            tail -n 80 ../xnu-*-deps/exporthdrs.log 2>/dev/null || true
+            echo "=== build.log (last 80 lines) ==="
+            tail -n 80 ../xnu-*-deps/build.log 2>/dev/null || true
+            exit 1
+          fi
+          KERNEL_BIN=$(ls -1 ../xnu-*/BUILD/obj/mach.development.bcm2837 2>/dev/null | head -n 1)
+          [ -s "$KERNEL_BIN" ] || KERNEL_BIN=$(ls -1 ../xnu-*/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 | head -n 1)
+          test -s "$KERNEL_BIN"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$KERNEL_BIN" "$GITHUB_WORKSPACE/dist/mach.development.bcm2837"
+          ls -lh "$GITHUB_WORKSPACE/dist/mach.development.bcm2837"
+          file "$GITHUB_WORKSPACE/dist/mach.development.bcm2837"
+
+      - name: Build S10 loader.efi (placeholder identity; real identity injected locally)
+        working-directory: hakios
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          LOADER_OUT="$GITHUB_WORKSPACE/dist" \
+          LOADER_CFLAGS='-DPAYLOAD_BASE=0x8E000000ULL -DPAYLOAD_MAX_SIZE=0x08000000ULL -DPAYLOAD_PARTITION="BOOT" -DLOG_PARTITION_DQMDBG' \
+            bash arch/arm64/boot/build.sh
+          rm -f "$GITHUB_WORKSPACE/dist/loader.obj"
+          ls -lh "$GITHUB_WORKSPACE/dist/loader.efi"
+
+      - name: Build iOS 27.2 (24B119) injected dylibs & userland tools
+        working-directory: hakios
+        env:
+          BUILD: "24B119"
+          BOARD: "beyond1lte"
+        run: |
+          export IOS="$GITHUB_WORKSPACE/ios-empty"
+          export OBJ="$GITHUB_WORKSPACE/dist/obj"
+          mkdir -p "$IOS" "$OBJ"
+
+          echo "=== Running darwin/userland/inj26.sh ==="
+          bash darwin/userland/inj26.sh
+
+          echo "=== Building static & arm64e userland tools (from root26-darwin.sh) ==="
+          bash -e -o pipefail -c '
+            RN="$PWD/darwin"
+            source "$RN/userland/env.sh"
+
+            CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
+            LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
+            $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
+            $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
+            for prog in init stage0 child var_store to_bench; do
+              $CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+            done
+
+            $DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ/net_test" "$US/src/net_test.m"
+            pac_strip "$OBJ/net_test"
+
+            $DYN -o "$OBJ/rwtouch" "$US/src/rwtouch.c"
+            pac_strip "$OBJ/rwtouch"
+
+            $DYN -o "$OBJ/apfsrw_test" "$US/src/apfsrw_test.c"
+            pac_strip "$OBJ/apfsrw_test"
+
+            $DYN -fobjc-arc -framework Foundation -o "$OBJ/xtra_fetch" "$RN/userland/xtra_fetch.m"
+            pac_strip "$OBJ/xtra_fetch"
+
+            $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
+            pac_strip "$OBJ/pm_test"
+
+            $DYN -lobjc -o "$OBJ/cpu_test" "$RN/userland/cpu_test.c"
+            pac_strip "$OBJ/cpu_test"
+
+            $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
+            pac_strip "$OBJ/torch_test"
+
+            $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
+            pac_strip "$OBJ/record_test"
+            "$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+
+            $DYN -framework CoreFoundation -framework SystemConfiguration -o "$OBJ/devname_test" "$RN/userland/devname_test.c"
+            pac_strip "$OBJ/devname_test"
+            "$LDID" -S"$RN/userland/devname_test.entitlements" "$OBJ/devname_test"
+
+            $DYN -fobjc-arc -framework Foundation -framework CoreBluetooth -o "$OBJ/blue_test" "$RN/userland/blue_test.m"
+            pac_strip "$OBJ/blue_test"
+            "$LDID" -S"$RN/userland/blue_test.entitlements" "$OBJ/blue_test"
+
+            $DYN -fobjc-arc -framework Foundation -o "$OBJ/oslog" "$RN/userland/oslog/oslog.m"
+            pac_strip "$OBJ/oslog"
+            "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
+          '
+
+          # Clean temporary build artifacts from dist/obj
+          rm -rf "$OBJ/src" "$OBJ/boards" "$OBJ"/*.o
+          ls -lh "$OBJ"
+
+      - name: Upload s10-kernel-userland artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: s10-kernel-userland
+          path: dist/
+          retention-days: 7
+
+  mu-uefi:
+    name: Build Mu-Silicium UEFI Firmware (SILICIUM_UEFI.fd + shim.bin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout hakios-s10 and ios-27 branches
+        run: |
+          git clone --depth=1 -b hakios-s10 https://github.com/malthiscode/ios-b1lte.git hakios
+          git clone --depth=1 -b ios-27 https://github.com/malthiscode/ios-b1lte.git ios27-repo
+
+      - name: Install EDK2 / Clang / LLD dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            build-essential git curl clang lld llvm python3 uuid-dev nasm iasl patch
+
+      - name: Assemble Mu-Silicium + Mu_Basecore & build BaseTools
+        working-directory: ios27-repo
+        run: |
+          python3 tools/srctree.py boot/firmware/mu assemble
+          python3 tools/srctree.py boot/firmware/mu-basecore assemble
+          make -C out/mu/Mu_Basecore/BaseTools -j"$(nproc)"
+
+      - name: Build loader.efi & SILICIUM_UEFI.fd for beyond1lte
+        run: |
+          TOP="$GITHUB_WORKSPACE/hakios"
+          MU="$GITHUB_WORKSPACE/ios27-repo/out/mu"
+          OUT="$GITHUB_WORKSPACE/dist-mu"
+          mkdir -p "$OUT"
+
+          # Build loader.efi with placeholder identity & exact S10 LOADER_CFLAGS
+          LOADER_OUT="$OUT" \
+          LOADER_CFLAGS='-DPAYLOAD_BASE=0x8E000000ULL -DPAYLOAD_MAX_SIZE=0x08000000ULL -DPAYLOAD_PARTITION="BOOT" -DLOG_PARTITION_DQMDBG' \
+            bash "$TOP/arch/arm64/boot/build.sh"
+          rm -f "$OUT/loader.obj"
+
+          # Apply exact S10 Mu-Silicium modifications from device/samsung/beyond1lte/image/firmware.sh
+          PKG="$MU/Platforms/Samsung/beyond1ltePkg"
+          DRIVERS="$MU/Silicon/Samsung/SamsungPkg/Drivers"
+          HERE="$TOP/device/samsung/beyond1lte/mu"
+          cp "$OUT/loader.efi" "$PKG/B2LXnuEmbedded/XnuLoader.efi"
+          patch -s -p1 -d "$DRIVERS" < "$HERE/ufs-flush.patch"
+          rm -rf "$PKG/Drivers/B2LUsbDeviceDxe"
+          cp -R "$HERE/B2LUsbDeviceDxe" "$PKG/Drivers/"
+
+          python3 - "$PKG" <<'PY'
+          import sys
+          def change(path, old, new):
+              text = open(path).read()
+              assert text.count(old) == 1, f'{path}: {old!r} is there {text.count(old)} times'
+              open(path, 'w').write(text.replace(old, new))
+          p, usb = sys.argv[1], '  %sbeyond1ltePkg/Drivers/B2LUsbDeviceDxe/B2LUsbDeviceDxe.inf\n'
+          open(p + '/Include/DXE.inc', 'a').write(usb % 'INF ')
+          touch = '  beyond1ltePkg/Drivers/B2LTouchDxe/B2LTouchDxe.inf\n'
+          change(p + '/beyond1lte.dsc', touch, touch + usb % '')
+          change(p + '/Drivers/B2LTouchDxe/B2LTouchDxe.c', ' TimerPeriodic,\n', ' TimerCancel,\n')
+          PY
+
+          export WORKSPACE="$MU"
+          export EDK_TOOLS_PATH="$MU/Mu_Basecore/BaseTools"
+          export EDK_TOOLS_BIN="$EDK_TOOLS_PATH/Source/C/bin"
+          export B2L_BOARD=beyond1lte
+          export PYTHON_COMMAND=python3
+          export CLANG_BIN="$(dirname "$(command -v clang)")/"
+          export PATH="$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_BIN:$CLANG_BIN:$PATH"
+          PACKAGES_PATH="$MU/Mu_Basecore:$MU/Platforms/Samsung:$MU/Common/Mu:$MU/Common/Mu_OEM_Sample:$MU/Silicon/Samsung:$MU/Silicon/Silicium"
+          for d in Silicium-ACPI Silicium-ACPI/Platforms/Samsung Silicium-ACPI/SoCs/Samsung; do
+            [ ! -d "$MU/$d" ] || PACKAGES_PATH="$PACKAGES_PATH:$MU/$d"
+          done
+          export PACKAGES_PATH
+
+          (cd "$MU" && build -a AARCH64 -t CLANGPDB -b RELEASE -n "$(nproc)" \
+            -p beyond1ltePkg/beyond1lte.dsc \
+            -D FD_BASE=0xC9000000 -D FD_SIZE=0x400000 -D FD_BLOCKS=0x400 \
+            -D ENABLE_SECUREBOOT=0 -D DEVICE_MODEL=0)
+
+          cp "$MU/Build/beyond1ltePkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd" "$OUT/"
+
+          # Pre-compile BootShim.bin and export DTB + mkbootimg.py for local packing on Mac
+          clang --target=aarch64-linux-gnu -c "$MU/BootShim/BootShim.S" -o "$OUT/shim.elf" \
+            -DREQUIRES_KERNEL_HEADER=1 -DFD_BASE=0xC9000000 -DFD_SIZE=0x400000
+          llvm-objcopy -O binary "$OUT/shim.elf" "$OUT/shim.bin"
+          rm -f "$OUT/shim.elf"
+          cp "$MU/BootShim/BootShim.S" "$OUT/"
+          cp "$MU/Resources/DTBs/beyond1lte.dtb" "$OUT/"
+          cp "$MU/Resources/Scripts/mkbootimg.py" "$OUT/"
+          ls -lh "$OUT"
+
+      - name: Upload s10-mu-uefi artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: s10-mu-uefi
+          path: dist-mu/
+          retention-days: 7
+
+  mali-metal:
+    name: Build Mali-G76 Metal Driver Bundle (StarbiteMetal.bundle + libmali_metal.dylib + PanVK)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout malthiscode/ios-b1lte (ios-27)
+        uses: actions/checkout@v4
+        with:
+          repository: malthiscode/ios-b1lte
+          ref: ios-27
+          path: ios27-repo
+
+      - name: Select Xcode 16.x and verify Metal compiler
+        run: |
+          ls -d /Applications/Xcode*.app
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          else
+            XCODE=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || echo /Applications/Xcode.app)
+            sudo xcode-select -s "$XCODE/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          echo "IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun -sdk iphoneos metal --version
+
+      - name: Install Homebrew LLVM / SPIRV / libclc / Meson / Ninja & Python venv
+        run: |
+          brew update
+          brew install llvm spirv-llvm-translator spirv-tools libclc bison flex meson ninja pkgconf
+          python3 -m venv "$GITHUB_WORKSPACE/ios27-repo/out/venv312"
+          "$GITHUB_WORKSPACE/ios27-repo/out/venv312/bin/pip" install --quiet mako pyyaml packaging
+
+      - name: Install Rust 1.98.0 + aarch64-apple-ios target
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
+          rustc +1.98.0 --version
+          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
+
+      - name: Prepare Homebrew hostenv & build PanVK + Bridge + mali-metal + StarbiteMetal.bundle
+        working-directory: ios27-repo
+        run: |
+          O="$PWD/out/panvk"
+          E="$O/hostenv"
+          C="$O/libclc-env"
+          T="$O/toolsbin"
+          mkdir -p "$E/bin" "$E/lib/pkgconfig" "$E/share/pkgconfig" "$C/share/pkgconfig" "$T"
+
+          LLVM_PFX=$(brew --prefix llvm)
+          SPIRV_TRANS_PFX=$(brew --prefix spirv-llvm-translator)
+          SPIRV_TOOLS_PFX=$(brew --prefix spirv-tools)
+          LIBCLC_PFX=$(brew --prefix libclc)
+          BISON_PFX=$(brew --prefix bison)
+          FLEX_PFX=$(brew --prefix flex)
+          PKGCONF_PFX=$(brew --prefix pkgconf)
+          MESON_PFX=$(brew --prefix meson)
+          NINJA_PFX=$(brew --prefix ninja)
+
+          ln -sf "$LLVM_PFX/bin/llvm-config" "$E/bin/llvm-config"
+          ln -sf "$PKGCONF_PFX/bin/pkg-config" "$E/bin/pkg-config"
+          ln -sf "$BISON_PFX/bin/bison" "$E/bin/bison"
+          ln -sf "$FLEX_PFX/bin/flex" "$E/bin/flex"
+
+          ln -sf "$MESON_PFX/bin/meson" "$T/meson"
+          ln -sf "$NINJA_PFX/bin/ninja" "$T/ninja"
+          ln -sf "$LLVM_PFX/bin/llvm-as" "$T/llvm-as"
+
+          # Symlink dylibs for -Wl,-rpath,$E/lib
+          for pfx in "$LLVM_PFX" "$SPIRV_TRANS_PFX" "$SPIRV_TOOLS_PFX"; do
+            for f in "$pfx"/lib/*.dylib; do
+              [ -e "$f" ] && ln -sf "$f" "$E/lib/"
+            done
+          done
+
+          # Collect all .pc files from LLVM, SPIRV-LLVM-Translator, SPIRV-Tools, and libclc
+          for pfx in "$LLVM_PFX" "$SPIRV_TRANS_PFX" "$SPIRV_TOOLS_PFX"; do
+            find "$pfx" -name '*.pc' -exec ln -sf {} "$E/lib/pkgconfig/" \;
+          done
+          find "$LIBCLC_PFX" -name '*.pc' -exec ln -sf {} "$C/share/pkgconfig/" \;
+
+          echo "=== Discovered .pc files ==="
+          ls -la "$E/lib/pkgconfig" "$C/share/pkgconfig"
+
+          export O
+          export HOSTENV="$E"
+          export LIBCLC="$C"
+          export TOOLS="$T"
+          export VENV="$PWD/out/venv312"
+          export LLVM_AS="$LLVM_PFX/bin/llvm-as"
+          export MESA_TARBALL="$O/mesa-26.2.6.tar.xz"
+          export CARGO_BUILD_JOBS=4
+
+          sh gpu/scion27/b2l/mk-panvk-b2l.sh panvk bridge mali bundle
+
+          echo "=== Verifying StarbiteMetal.bundle binaries ==="
+          BUNDLE="$O/stage/System/Library/Extensions/StarbiteMetal.bundle"
+          ls -la "$BUNDLE"
+          for f in "$BUNDLE/StarbiteMetal" "$BUNDLE/libmali_metal.dylib" "$BUNDLE/libvulkan_panfrost.dylib"; do
+            echo "--- $(basename "$f") ---"
+            file "$f"
+            lipo -info "$f" || true
+            codesign -dvv "$f" 2>&1 | head -n 8 || true
+          done
+
+      - name: Upload s10-mali-metal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: s10-mali-metal
+          path: ios27-repo/out/panvk/stage/
+          retention-days: 7
