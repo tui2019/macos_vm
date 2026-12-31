@@ -23,6 +23,16 @@ on:
         required: false
         default: "fix/s10-camera-ssp"
         type: string
+      ios27_repo:
+        description: "GitHub owner/repo for ios-27 branch (mali-metal)"
+        required: false
+        default: "malthiscode/ios-b1lte"
+        type: string
+      ios27_ref:
+        description: "Branch/commit for ios-27 (mali-metal)"
+        required: false
+        default: "ios-27"
+        type: string
 
 permissions:
   contents: read
@@ -313,11 +323,11 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - name: Checkout malthiscode/ios-b1lte (ios-27)
+      - name: Checkout ios-27 repo
         uses: actions/checkout@v4
         with:
-          repository: malthiscode/ios-b1lte
-          ref: ios-27
+          repository: ${{ inputs.ios27_repo || 'malthiscode/ios-b1lte' }}
+          ref: ${{ inputs.ios27_ref || 'ios-27' }}
           path: ios27-repo
 
       - name: Select Xcode 16.x and verify Metal compiler
@@ -352,6 +362,17 @@ jobs:
           rustc +1.98.0 --version
           echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
           echo "RUSTUP_HOME=$HOME/.rustup" >> "$GITHUB_ENV"
+
+      - name: Cache PanVK + Rust bridge (speed up mali-metal rebuilds)
+        id: panvk-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios27-repo/out/panvk/metal27/build/mesa
+            ios27-repo/out/panvk/ios
+            ios27-repo/out/panvk/drm-shim
+            ios27-repo/out/panvk/mesa-26.2.6.tar.xz
+          key: s10-panvk-bridge-v1-${{ hashFiles('ios27-repo/gpu/mesa/patches/**', 'ios27-repo/gpu/mesa/air/**', 'ios27-repo/gpu/scion27/b2l/mk-panvk-b2l.sh') }}
 
       - name: Prepare Homebrew hostenv & build PanVK + Bridge + mali-metal + StarbiteMetal.bundle
         working-directory: ios27-repo
@@ -406,7 +427,12 @@ jobs:
           export MESA_TARBALL="$O/mesa-26.2.6.tar.xz"
           export CARGO_BUILD_JOBS=4
 
-          sh gpu/scion27/b2l/mk-panvk-b2l.sh panvk bridge mali bundle
+          if [ -f "$O/ios/libvulkan_panfrost.dylib" ] && [ -f "$O/ios/libnative_metal_bridge.a" ] && [ -d "$O/metal27/build/mesa/build-vk26" ]; then
+            echo "=== PanVK + Rust bridge cache hit: rebuilding mali + bundle only ==="
+            sh gpu/scion27/b2l/mk-panvk-b2l.sh mali bundle
+          else
+            sh gpu/scion27/b2l/mk-panvk-b2l.sh panvk bridge mali bundle
+          fi
 
           echo "=== Verifying StarbiteMetal.bundle binaries ==="
           BUNDLE="$O/stage/System/Library/Extensions/StarbiteMetal.bundle"
